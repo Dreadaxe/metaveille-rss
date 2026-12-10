@@ -6,7 +6,7 @@ import urllib.parse
 from build_rss import ACTOR_ID, api_json
 
 SAFE_KEYS = ("resultsLimit", "maxPosts", "maxItems", "sort", "sorting", "sortBy",
-             "viewOption", "onlyPostsNewerThan", "startDate", "endDate")
+             "viewOption", "onlyPostsNewerThan", "onlyPostsOlderThan", "startDate", "endDate")
 
 
 def redact_input(value):
