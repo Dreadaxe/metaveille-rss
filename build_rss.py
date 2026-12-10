@@ -21,6 +21,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 from import_comments import merge_comments_dataset
+from check_freshness import freshness
 
 GROUP_ID = '309721797057912'
 GROUP_URL = 'https://www.facebook.com/groups/309721797057912/'
@@ -31,7 +32,7 @@ TZ = ZoneInfo('Europe/Paris')
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / 'data' / 'state.json'
 SITE = ROOT / 'site'
-MAX_RUNS = 35
+MAX_RUNS = 100
 RSS_WEEKS = 12
 MAX_ITEMS_PER_DATASET = 300
 
@@ -246,9 +247,16 @@ def sync_apify(state, token, now=None):
             continue
         if not isinstance(items, list):
             raise RuntimeError('Format des publications Apify invalide.')
+        accepted = [item for item in items if isinstance(item, dict) and valid_group(item)
+                    and post_key(item) and safe_url(item.get('url'))]
+        dates = [dt for item in accepted if (dt := when(item.get('time')))]
+        newest = max(dates, default=None)
         new_p, new_c = merge_dataset(state, items, run.get('finishedAt') or utc_now(), rid)
         state['runs'][rid] = {'finished_at': run.get('finishedAt') or '', 'items_read': len(items),
-                              'posts_added': new_p, 'comments_added': new_c}
+                              'posts_added': new_p, 'comments_added': new_c,
+                              'accepted_posts': len(accepted),
+                              'unique_posts': len({post_key(item) for item in accepted}),
+                              'newest_post': newest.isoformat() if newest else None}
         changes['runs_imported'] += 1
         changes['new_posts'] += new_p
         changes['new_comments'] += new_c
@@ -497,6 +505,73 @@ def site_url():
     return f'https://{account.lower()}.github.io/{slug}/'
 
 
+def collection_status(state, now=None):
+    """Distinguish ingestion time, source publication time and new IDs."""
+    now = now or datetime.now(timezone.utc)
+    report = freshness(state, now)
+    runs = sorted((r for r in state.get('runs', {}).values() if when(r.get('finished_at'))),
+                  key=lambda r: when(r['finished_at']), reverse=True)
+    latest = runs[0] if runs else {}
+    recent = [r for r in runs if 0 <= (now - when(r['finished_at'])).total_seconds() <= 7 * 86400]
+    last_run = when(latest.get('finished_at'))
+    run_stale = last_run is None or (now - last_run).total_seconds() > 36 * 3600
+    return {**report, 'last_run': last_run.isoformat() if last_run else None,
+            'run_stale': run_stale, 'runs_7d': len(recent),
+            'items_7d': sum(r.get('items_read', 0) for r in recent),
+            'new_posts_7d': sum(r.get('posts_added', 0) for r in recent),
+            'new_comments_7d': sum(r.get('comments_added', 0) for r in recent),
+            'latest_dataset_items': latest.get('items_read'),
+            'latest_dataset_newest': latest.get('newest_post')}
+
+
+def status_html(report):
+    if report['run_stale']:
+        label = '⚠ Collecte source absente ou ancienne (plus de 36 h)'
+    elif report['stale']:
+        label = '⚠ Publications potentiellement obsolètes (plus de 7 jours)'
+    else:
+        label = 'Publications récentes détectées — exhaustivité non vérifiée'
+    def date_label(value):
+        stamp = when(value)
+        return stamp.strftime('%d/%m/%Y à %H:%M') if stamp else 'inconnue'
+    return (
+        '<section style="border:1px solid currentColor;padding:1rem;margin:1rem 0;border-radius:8px">'
+        '<h2>État de la veille</h2><p><strong>' + esc(label) + '</strong></p>'
+        '<p>Dernière collecte source : ' + esc(date_label(report['last_run'])) + '<br>'
+        'Dernière publication archivée : ' + esc(date_label(report['latest_post'])) + '<br>'
+        'Publication la plus récente du dernier dataset : ' + esc(date_label(report['latest_dataset_newest'])) + '<br>'
+        'Publications datées des 7 derniers jours : ' + esc(report['published_last_7_days']) + '<br>'
+        'Sur 7 jours : ' + esc(report['runs_7d']) + ' collectes, ' + esc(report['items_7d']) +
+        ' éléments lus, ' + esc(report['new_posts_7d']) + ' nouvelles publications archivées, ' +
+        esc(report['new_comments_7d']) + ' nouveaux commentaires intégrés depuis les datasets de publications.</p>'
+        '<p>Une collecte réussie ne garantit pas la fraîcheur ni l’exhaustivité du groupe Facebook. '
+        'Une absence de nouveauté peut aussi correspondre à un groupe calme.</p></section>')
+
+
+def audit_stale_source(state, token):
+    """Read existing Apify INPUT only; never start an Actor or change a task."""
+    report = collection_status(state)
+    if not (report['stale'] or report['run_stale']):
+        return
+    print('::warning::MetaVeille : fraîcheur de la source à vérifier.')
+    try:
+        from audit_apify_input import inspect
+        rid, audit = inspect(token)
+        settings = audit.get('settings', {})
+        # Log only numeric limits, date/sort fields are checked in the existing manual audit.
+        safe = {k: v for k, v in settings.items() if k in ('resultsLimit', 'maxPosts', 'maxItems')
+                and type(v) is int}
+        print('Audit Apify (lecture seule), run :', rid, 'limites :', json.dumps(safe))
+        if safe.get('resultsLimit') == 20:
+            print('::warning::Apify est configuré pour 20 résultats : tester une limite supérieure dans la tâche Apify.')
+        for key in ('sort', 'sorting', 'sortBy', 'viewOption', 'onlyPostsNewerThan', 'onlyPostsOlderThan', 'startDate', 'endDate'):
+            if key in settings:
+                print('Paramètre Apify présent :', key)
+    except Exception as exc:
+        # An optional diagnostic must not prevent archive publication; never print request secrets.
+        print('::warning::Audit Apify non disponible (' + type(exc).__name__ + ').')
+
+
 def make_site(state, today=None, base_url=None):
     # Pseudonymes d'affichage : les archives conservent toujours les noms d'origine.
     aliases_file = ROOT / 'data' / 'auteurs.json'
@@ -538,6 +613,7 @@ def make_site(state, today=None, base_url=None):
           '<meta name="viewport" content="width=device-width,initial-scale=1">'
           '<title>MetaVeille — Bilans Groupe Facebook Warhammer Quest Fr</title><style>' + CSS + '</style></head><body><main>'
           '<h1>MetaVeille — Bilans hebdomadaires</h1><p><a href="rss.xml">S’abonner au flux RSS ↗</a></p>'
+          + status_html(collection_status(state)) +
           '<ul>' + (links or '<li>Première publication en attente.</li>') + '</ul>'
           '<p>Commentaires : sélection partielle, pas la totalité des échanges.</p></main></body></html>',
           encoding='utf-8')
@@ -562,6 +638,7 @@ def main():
         changes = sync_apify(state, token)
         print('Synchronisation:', changes)
         print('Commentaires (runs terminés):', sync_comments_runs(state, token))
+        audit_stale_source(state, token)
     d = date.fromisoformat(args.today) if args.today else datetime.now(TZ).date()
     files = make_site(state, today=d)
     # Only save an archive successfully synchronized or deliberately seeded/offline.
